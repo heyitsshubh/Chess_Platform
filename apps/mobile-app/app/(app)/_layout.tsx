@@ -6,14 +6,14 @@
 // ============================================================
 import { Redirect, Stack } from "expo-router";
 import { useAuthStore } from "@/store/authStore";
-import { useSocket } from "@/hooks/useSocket";
+import { useSocketConnection } from "@/hooks/useSocket";
 
 export default function AppLayout() {
   const token = useAuthStore((s) => s.token);
   const isHydrated = useAuthStore((s) => s.isHydrated);
 
-  // Initialize socket connection for the entire authenticated session
-  useSocket();
+  // The one socket connection for the whole authenticated session
+  useSocketConnection();
 
   if (!isHydrated) return null;
   if (!token) return <Redirect href="/(auth)/login" />;

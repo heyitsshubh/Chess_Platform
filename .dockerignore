@@ -1,11 +1,17 @@
-node_modules
-.turbo
-dist
-.env
-.env.*
-*.log
+# Patterns are recursive (**/) — a bare "node_modules" only matches the repo root,
+# and pnpm's per-package node_modules symlinks break the build context.
+**/node_modules
+**/.turbo
+**/dist
+**/.env
+**/.env.*
+!**/.env.example
+**/*.log
 .git
 .github
 README.md
 integration_test.ts
+api_test.ts
+scripts
+docs
 apps/mobile-app

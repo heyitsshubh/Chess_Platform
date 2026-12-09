@@ -134,7 +134,8 @@ function BoardCell({
 interface Props {
   fen: string;
   myColor: "white" | "black";
-  onMove: (from: number, to: number) => void;
+  /** from/to are UI indices; isPromotion = a pawn reaching the last rank */
+  onMove: (from: number, to: number, isPromotion: boolean) => void;
   isMyTurn: boolean;
 }
 
@@ -216,7 +217,13 @@ export function ChessBoard({ fen, myColor, onMove, isMyTurn }: Props) {
           setValidMoves(getValidMovesForSquare(index));
           return;
         }
-        onMove(selectedSquare, index);
+        // UI row 0 is rank 8, row 7 is rank 1
+        const moving = board[selectedSquare];
+        const targetRow = Math.floor(index / 8);
+        const isPromotion =
+          (moving === "P" && targetRow === 0) ||
+          (moving === "p" && targetRow === 7);
+        onMove(selectedSquare, index, isPromotion);
         selectSquare(null);
         setValidMoves([]);
       }

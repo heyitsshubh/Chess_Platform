@@ -1,8 +1,10 @@
 import axios from 'axios';
 import { io } from 'socket.io-client';
 
-const API_URL = 'http://localhost/auth';
-const SOCKET_URL = 'http://localhost';
+// Defaults go through the NGINX gateway (local docker setup).
+// CI has no NGINX, so it points these straight at the services.
+const API_URL = process.env.AUTH_API_URL || 'http://localhost/auth';
+const SOCKET_URL = process.env.SOCKET_URL || 'http://localhost';
 
 async function runIntegrationTest() {
   console.log('--- CHESS PLATFORM INTEGRATION TEST ---');
@@ -94,6 +96,11 @@ async function runIntegrationTest() {
           process.exit(0);
         }, 1000);
       }, 1000);
+    });
+
+    socket.on('connect_error', (err) => {
+      console.error('Socket connection failed:', err.message);
+      process.exit(1);
     });
 
     socket.on('error', (err) => {

@@ -23,6 +23,7 @@ import {
 import { IUserRepository } from "../../domain/repositories/IUserRepository";
 import { ITokenStore } from "../../infrastructure/cache/ITokenStore";
 import { IEmailService } from "../../infrastructure/email/IEmailService";
+import { UnauthorizedError } from "@chess/errors";
 
 export class AuthController {
   private readonly registerUser: RegisterUser;
@@ -33,8 +34,8 @@ export class AuthController {
   private readonly resetPassword: ResetPassword;
 
   constructor(
-    userRepo: IUserRepository,
-    tokenStore: ITokenStore,
+    private readonly userRepo: IUserRepository,
+    private readonly tokenStore: ITokenStore,
     emailService: IEmailService,
   ) {
     this.registerUser = new RegisterUser(userRepo, tokenStore, emailService);
@@ -128,7 +129,16 @@ export class AuthController {
     next: NextFunction,
   ): Promise<void> => {
     try {
-      // The token will have been validated by authenticate middleware
+      // req.user was set by the authenticate middleware. An access token and
+      // its refresh token share a tokenId, so this revokes this session's
+      // refresh token even when the client (e.g. mobile) sends no cookie.
+      // The access token itself stays valid until it expires (stateless JWT).
+      if (req.user) {
+        await this.tokenStore.revokeRefreshToken(
+          req.user.sub,
+          req.user.tokenId,
+        );
+      }
       res.clearCookie("refreshToken");
       res.json({ success: true, message: "Logged out successfully" });
     } catch (err) {
@@ -186,8 +196,18 @@ export class AuthController {
     }
   };
 
-  me = async (req: Request, res: Response): Promise<void> => {
-    // req.user is set by authenticate middleware
-    res.json({ success: true, data: req.user });
+  // Returns the stored profile (incl. elo), not just the JWT claims
+  me = async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    try {
+      const user = req.user && (await this.userRepo.findById(req.user.sub));
+      if (!user) throw new UnauthorizedError("User no longer exists");
+      res.json({ success: true, data: user.toPublic() });
+    } catch (err) {
+      next(err);
+    }
   };
 }

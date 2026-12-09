@@ -1,25 +1,32 @@
 # =============================================================
 # CD — Continuous Deployment (Backend Services)
 #
-# Triggers: push to main after CI passes.
+# Triggers:
+#   - CI workflow completed successfully on main (never deploys a red build)
+#   - Manual run (workflow_dispatch)
 #
 # Pipeline:
 #  1. Build Docker images for auth-service and game-service
+#     from the exact commit CI tested
 #  2. Push images to GitHub Container Registry (GHCR)
-#  3. Tag: latest + short SHA (e.g. sha-a1b2c3d)
-#  4. Deploy to production (SSH + docker compose pull + up)
+#  3. Tag: sha-<commit> (immutable, used for deploy/rollback) + latest on main
+#  4. Deploy that exact tag to the server (SSH + docker compose pull + up)
 #
 # Required Secrets:
 #   DEPLOY_HOST         — SSH host / IP of your server
 #   DEPLOY_USER         — SSH user (e.g. ubuntu)
 #   DEPLOY_SSH_KEY      — Private SSH key (PEM)
 #   DEPLOY_PATH         — Path to project on server (e.g. /opt/chess)
+# Optional:
+#   SLACK_WEBHOOK_URL   — deploy notifications (step is skipped if unset)
 # =============================================================
 
 name: CD — Backend Deploy
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -31,29 +38,34 @@ on:
         options: [production, staging]
 
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: deploy-${{ github.event.inputs.environment || 'production' }}
   cancel-in-progress: false     # Never cancel an in-flight deploy
 
 env:
   REGISTRY: ghcr.io
   IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}
+  # The commit CI tested (workflow_run) or the dispatched commit
+  DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   # ─────────────────────────────────────────────────────────────
-  # Job 1: Build & push auth-service Docker image
+  # Job 1: Build & push both service images
   # ─────────────────────────────────────────────────────────────
-  build-auth:
-    name: Build auth-service image
+  build:
+    name: Build ${{ matrix.service }} image
     runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     permissions:
       contents: read
       packages: write
-    outputs:
-      image: ${{ steps.meta.outputs.tags }}
-      digest: ${{ steps.push.outputs.digest }}
+    strategy:
+      matrix:
+        service: [auth-service, game-service]
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -69,90 +81,36 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE_PREFIX }}/chess-auth-service
+          images: ${{ env.IMAGE_PREFIX }}/chess-${{ matrix.service }}
           tags: |
-            type=ref,event=branch
-            type=sha,prefix=sha-,format=short
+            type=raw,value=sha-${{ env.DEPLOY_SHA }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push
-        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: apps/auth-service/Dockerfile
+          file: apps/${{ matrix.service }}/Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            NODE_ENV=production
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
   # ─────────────────────────────────────────────────────────────
-  # Job 2: Build & push game-service Docker image
-  # ─────────────────────────────────────────────────────────────
-  build-game:
-    name: Build game-service image
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image: ${{ steps.meta.outputs.tags }}
-      digest: ${{ steps.push.outputs.digest }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE_PREFIX }}/chess-game-service
-          tags: |
-            type=ref,event=branch
-            type=sha,prefix=sha-,format=short
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build and push
-        id: push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: apps/game-service/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            NODE_ENV=production
-
-  # ─────────────────────────────────────────────────────────────
-  # Job 3: Deploy to server via SSH
+  # Job 2: Deploy to server via SSH
   # ─────────────────────────────────────────────────────────────
   deploy:
     name: Deploy to ${{ github.event.inputs.environment || 'production' }}
     runs-on: ubuntu-latest
-    needs: [build-auth, build-game]
+    needs: [build]
     environment:
       name: ${{ github.event.inputs.environment || 'production' }}
       url: https://chess.example.com
+    env:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
 
     steps:
-      - uses: actions/checkout@v4
-
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.0.3
         with:
@@ -161,31 +119,33 @@ jobs:
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           script: |
             set -e
-            cd ${{ secrets.DEPLOY_PATH }}
+            cd ${{ secrets.DEPLOY_PATH }}/docker
+            export IMAGE_TAG=sha-${{ env.DEPLOY_SHA }}
 
-            echo "📦 Pulling latest images..."
-            docker pull ghcr.io/${{ github.repository_owner }}/chess-auth-service:latest
-            docker pull ghcr.io/${{ github.repository_owner }}/chess-game-service:latest
+            echo "📦 Pulling $IMAGE_TAG..."
+            docker compose -f docker-compose.prod.yml pull auth-service game-service
 
             echo "🔄 Restarting services..."
-            docker compose -f docker/docker-compose.prod.yml up -d --no-deps \
-              auth-service game-service
+            docker compose -f docker-compose.prod.yml up -d --no-deps auth-service game-service
 
             echo "🔍 Verifying health..."
-            sleep 5
-            curl -sf http://localhost/auth/health || exit 1
-            curl -sf http://localhost/game/health || exit 1
+            for url in http://localhost/auth/health http://localhost/game/health; do
+              for i in $(seq 1 30); do
+                curl -sf "$url" > /dev/null && echo "✅ $url" && break
+                [ "$i" = 30 ] && echo "❌ $url not healthy" && exit 1
+                sleep 2
+              done
+            done
 
-            echo "✅ Deploy complete — sha ${{ github.sha }}"
+            echo "✅ Deploy complete — $IMAGE_TAG"
 
       - name: Notify deployment
-        if: always()
+        if: always() && env.SLACK_WEBHOOK_URL != ''
         uses: slackapi/slack-github-action@v1.27.0
         with:
           payload: |
             {
-              "text": "${{ job.status == 'success' && '✅' || '❌' }} *chess-platform* deployed to `${{ github.event.inputs.environment || 'production' }}` — <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>"
+              "text": "${{ job.status == 'success' && '✅' || '❌' }} *chess-platform* deployed to `${{ github.event.inputs.environment || 'production' }}` — <${{ github.server_url }}/${{ github.repository }}/commit/${{ env.DEPLOY_SHA }}|${{ env.DEPLOY_SHA }}>"
             }
         env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

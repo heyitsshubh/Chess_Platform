@@ -6,12 +6,15 @@ services:
     image: postgres:14-alpine
     container_name: chess_postgres
     environment:
+      POSTGRES_USER: chess_admin
       POSTGRES_PASSWORD: chess_password
       POSTGRES_DB: chess_db
     ports:
       - '5432:5432'
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      # Creates chess_auth_db + chess_game_db on first init of the volume
+      - ./init-dbs.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U chess_admin -d chess_db"]
       interval: 10s

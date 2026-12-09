@@ -2,7 +2,16 @@
 // Core Types and Interfaces
 // ============================================================
 
-export type TimeControl = "1|0" | "3|0" | "10|0";
+export const TIME_CONTROLS = ["1|0", "3|0", "5|0", "10|0"] as const;
+export type TimeControl = (typeof TIME_CONTROLS)[number];
+
+// Socket payloads are untrusted: validate before use
+export function isTimeControl(value: unknown): value is TimeControl {
+  return (
+    typeof value === "string" &&
+    (TIME_CONTROLS as readonly string[]).includes(value)
+  );
+}
 
 export interface PlayerSession {
   userId: string;
@@ -30,3 +39,8 @@ export interface ActiveGame {
   lastMoveTimestamp: number; // Unix epoch of last move
   status: "IN_PROGRESS" | "COMPLETED" | "ABORTED";
 }
+
+export type Winner = "WHITE" | "BLACK";
+
+export type GameEndReason =
+  "CHECKMATE" | "STALEMATE" | "RESIGNATION" | "TIMEOUT" | "ABANDONED";
