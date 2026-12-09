@@ -21,6 +21,7 @@ function makeMockUser(overrides: Partial<User> = {}): User {
     passwordHash: '$2a$12$hashedpassword',
     role: UserRole.USER,
     isVerified: false,
+    elo: 1200,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,

@@ -19,6 +19,7 @@ export class PrismaUserRepository implements IUserRepository {
     passwordHash: string | null;
     role: string;
     isVerified: boolean;
+    elo: number;
     createdAt: Date;
     updatedAt: Date;
   }): User {

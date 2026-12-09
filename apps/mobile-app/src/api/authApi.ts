@@ -17,13 +17,16 @@ export interface LoginPayload {
   password: string;
 }
 
+// Shape of GET /auth/me (the stored user, see User.toPublic in auth-service)
 export interface UserProfile {
-  sub: string;
+  id: string;
   email: string;
   username: string;
   role: string;
-  iat: number;
-  exp: number;
+  isVerified: boolean;
+  elo: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AuthTokens {

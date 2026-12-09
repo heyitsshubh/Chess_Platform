@@ -23,6 +23,7 @@ export interface UserProps {
   passwordHash: string | null;
   role: UserRole;
   isVerified: boolean;
+  elo: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -34,6 +35,7 @@ export class User {
   public readonly passwordHash: string | null;
   public readonly role: UserRole;
   public readonly isVerified: boolean;
+  public readonly elo: number;
   public readonly createdAt: Date;
   public readonly updatedAt: Date;
 
@@ -44,6 +46,7 @@ export class User {
     this.passwordHash = props.passwordHash;
     this.role = props.role;
     this.isVerified = props.isVerified;
+    this.elo = props.elo;
     this.createdAt = props.createdAt;
     this.updatedAt = props.updatedAt;
   }
@@ -61,6 +64,7 @@ export class User {
       username: this.username,
       role: this.role,
       isVerified: this.isVerified,
+      elo: this.elo,
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
     };

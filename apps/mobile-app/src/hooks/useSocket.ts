@@ -1,76 +1,83 @@
 // ============================================================
-// useSocket Hook
+// Socket connection (one per app session)
 //
-// Manages the Socket.IO connection lifecycle. The socket is
-// created once after authentication and torn down on logout.
+// useSocketConnection() owns the connection: call it ONCE, in the
+// authenticated layout. It connects when logged in and disconnects
+// on logout. useSocket() just returns emitters that use that single
+// shared socket, so screens never open their own connections.
 // ============================================================
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useMemo } from "react";
 import { io, Socket } from "socket.io-client";
 import { useAuthStore } from "@/store/authStore";
 import { useGameStore } from "@/store/gameStore";
 
 const SOCKET_URL = process.env.EXPO_PUBLIC_API_URL ?? "http://localhost";
 
-export function useSocket() {
-  const socketRef = useRef<Socket | null>(null);
+let socket: Socket | null = null;
+
+export function useSocketConnection() {
   const token = useAuthStore((s) => s.token);
-  const user = useAuthStore((s) => s.user);
-  const { initGame, applyMove, endGame, setIdle } = useGameStore();
+  const userId = useAuthStore((s) => s.user?.id);
 
   useEffect(() => {
-    if (!token || !user) return;
+    if (!token || !userId) return;
 
-    const socket = io(SOCKET_URL, {
+    const s = io(SOCKET_URL, {
       path: "/socket.io/",
       transports: ["websocket"],
       auth: { token },
       reconnectionAttempts: 5,
     });
+    socket = s;
+    const game = () => useGameStore.getState();
 
-    socketRef.current = socket;
+    s.on("connect", () => console.log("[Socket] Connected:", s.id));
+    s.on("disconnect", (reason) =>
+      console.log("[Socket] Disconnected:", reason),
+    );
 
-    socket.on("connect", () => {
-      console.log("[Socket] Connected:", socket.id);
+    s.on("matchmaking:matched", (data) => {
+      game().initGame({ ...data, myUserId: userId });
+    });
+    s.on("matchmaking:error", (message: string) => {
+      game().setIdle();
+      game().setError(message);
     });
 
-    socket.on("disconnect", (reason) => {
-      console.log("[Socket] Disconnected:", reason);
+    s.on("game:move_made", ({ fen, whiteTime, blackTime }) => {
+      game().applyMove(fen, whiteTime, blackTime);
     });
-
-    socket.on("matchmaking:matched", (data) => {
-      initGame({ ...data, myUserId: user.sub });
+    s.on("game:end", ({ winner, reason }) => {
+      game().endGame(winner, reason);
     });
-
-    socket.on("game:move_made", ({ fen, whiteTime, blackTime }) => {
-      applyMove(fen, whiteTime, blackTime);
-    });
-
-    socket.on("game:end", ({ winner, reason }) => {
-      endGame(winner, reason);
+    s.on("game:error", (message: string) => {
+      game().setError(message);
     });
 
     return () => {
-      socket.disconnect();
-      socketRef.current = null;
+      s.disconnect();
+      if (socket === s) socket = null;
     };
-  }, [token, user]);
+  }, [token, userId]);
+}
 
-  const joinQueue = useCallback((timeControl: string) => {
-    socketRef.current?.emit("matchmaking:join", timeControl);
-  }, []);
-
-  const leaveQueue = useCallback(() => {
-    socketRef.current?.emit("matchmaking:leave");
-    setIdle();
-  }, []);
-
-  const sendMove = useCallback((gameId: string, move: number) => {
-    socketRef.current?.emit("game:move", { gameId, move });
-  }, []);
-
-  const resign = useCallback((gameId: string) => {
-    socketRef.current?.emit("game:resign", gameId);
-  }, []);
-
-  return { joinQueue, leaveQueue, sendMove, resign, socket: socketRef.current };
+export function useSocket() {
+  return useMemo(
+    () => ({
+      joinQueue: (timeControl: string) => {
+        socket?.emit("matchmaking:join", timeControl);
+      },
+      leaveQueue: () => {
+        socket?.emit("matchmaking:leave");
+        useGameStore.getState().setIdle();
+      },
+      sendMove: (gameId: string, move: number) => {
+        socket?.emit("game:move", { gameId, move });
+      },
+      resign: (gameId: string) => {
+        socket?.emit("game:resign", gameId);
+      },
+    }),
+    [],
+  );
 }

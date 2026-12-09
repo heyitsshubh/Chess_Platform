@@ -1,36 +1,70 @@
 // ============================================================
 // Live Game Screen — Material Design 3
 // ============================================================
-import React, { useCallback } from "react";
+import React, { useCallback, useState } from "react";
 import { View, StyleSheet, Alert } from "react-native";
-import { Text, Surface, Button, Icon } from "react-native-paper";
+import {
+  Text,
+  Surface,
+  Button,
+  Icon,
+  Dialog,
+  Portal,
+} from "react-native-paper";
 import { router } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { Move, MoveFlags } from "@chess/engine";
 import { ChessBoard, uiToEngine } from "@/components/game/ChessBoard";
 import { PlayerCard } from "@/components/game/PlayerCard";
 import { GradientButton } from "@/components/ui/GradientButton";
 import { useGameStore } from "@/store/gameStore";
-import { useAuthStore } from "@/store/authStore";
 import { useSocket } from "@/hooks/useSocket";
 import { MD_COLORS } from "@/theme";
+
+const PROMOTION_CHOICES = [
+  { label: "Queen", icon: "chess-queen", flag: MoveFlags.PR_QUEEN },
+  { label: "Rook", icon: "chess-rook", flag: MoveFlags.PR_ROOK },
+  { label: "Bishop", icon: "chess-bishop", flag: MoveFlags.PR_BISHOP },
+  { label: "Knight", icon: "chess-knight", flag: MoveFlags.PR_KNIGHT },
+];
 
 export default function GameScreen() {
   const game   = useGameStore((s) => s.game);
   const status = useGameStore((s) => s.status);
   const reset  = useGameStore((s) => s.reset);
-  const user   = useAuthStore((s) => s.user);
   const { sendMove, resign } = useSocket();
+  // A pawn move to the last rank waits here until the player picks a piece
+  const [pendingPromotion, setPendingPromotion] = useState<{
+    from: number;
+    to: number;
+  } | null>(null);
 
-  const handleMove = useCallback(
-    (from: number, to: number) => {
+  const send = useCallback(
+    (from: number, to: number, flags: number) => {
       if (!game) return;
-      const fromEngine = uiToEngine(from);
-      const toEngine = uiToEngine(to);
-      const moveEncoded = (toEngine << 6) | fromEngine;
-      sendMove(game.gameId, moveEncoded);
+      // The server matches from/to against legal moves; for promotions it
+      // also uses the promoted piece from these flags.
+      sendMove(
+        game.gameId,
+        Move.encode(uiToEngine(from), uiToEngine(to), flags),
+      );
     },
     [game, sendMove],
   );
+
+  const handleMove = useCallback(
+    (from: number, to: number, isPromotion: boolean) => {
+      if (isPromotion) setPendingPromotion({ from, to });
+      else send(from, to, MoveFlags.QUIET);
+    },
+    [send],
+  );
+
+  const choosePromotion = (flag: number) => {
+    if (pendingPromotion)
+      send(pendingPromotion.from, pendingPromotion.to, flag);
+    setPendingPromotion(null);
+  };
 
   const handleResign = () => {
     Alert.alert("Resign?", "Are you sure you want to resign this game?", [
@@ -154,6 +188,29 @@ export default function GameScreen() {
           </Button>
         )}
       </View>
+
+      {/* ── Promotion picker ── */}
+      <Portal>
+        <Dialog
+          visible={pendingPromotion !== null}
+          onDismiss={() => setPendingPromotion(null)}
+        >
+          <Dialog.Title>Promote to</Dialog.Title>
+          <Dialog.Content style={styles.promoRow}>
+            {PROMOTION_CHOICES.map((c) => (
+              <Button
+                key={c.label}
+                mode="contained-tonal"
+                icon={c.icon}
+                onPress={() => choosePromotion(c.flag)}
+                style={styles.promoBtn}
+              >
+                {c.label}
+              </Button>
+            ))}
+          </Dialog.Content>
+        </Dialog>
+      </Portal>
     </SafeAreaView>
   );
 }
@@ -193,4 +250,7 @@ const styles = StyleSheet.create({
   resultReason: { color: MD_COLORS.onSurfaceVariant, textTransform: "capitalize" },
 
   resignBtn: { marginTop: 4, alignSelf: "center" },
+
+  promoRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  promoBtn: { flexGrow: 1, minWidth: "45%" },
 });

@@ -38,7 +38,8 @@ export default function HomeScreen() {
   const user   = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
   const status = useGameStore((s) => s.status);
-  const game   = useGameStore((s) => s.game);
+  const gameId = useGameStore((s) => s.game?.gameId);
+  const error  = useGameStore((s) => s.error);
   const { joinQueue, leaveQueue } = useSocket();
   const [selected, setSelected] = useState("3|0");
 
@@ -47,9 +48,10 @@ export default function HomeScreen() {
     joinQueue(selected);
   };
 
+  // Navigate once per new game (not on every move: the game object changes each move)
   React.useEffect(() => {
-    if (status === "playing" && game) router.push("/(app)/game");
-  }, [status, game]);
+    if (status === "playing" && gameId) router.push("/(app)/game");
+  }, [status === "playing", gameId]);
 
   const initials = user?.username?.[0]?.toUpperCase() ?? "?";
 
@@ -85,7 +87,9 @@ export default function HomeScreen() {
             <Badge style={styles.badge}>Unranked</Badge>
           </View>
           <View style={styles.ratingRow}>
-            <Text variant="displayMedium" style={styles.ratingNum}>1200</Text>
+            <Text variant="displayMedium" style={styles.ratingNum}>
+              {user?.elo ?? "—"}
+            </Text>
             <Text variant="titleSmall" style={styles.eloLabel}>ELO</Text>
           </View>
           <Divider style={styles.divider} />
@@ -122,6 +126,12 @@ export default function HomeScreen() {
             </Chip>
           ))}
         </View>
+
+        {error && status === "idle" ? (
+          <Text variant="bodyMedium" style={styles.errorText}>
+            {error}
+          </Text>
+        ) : null}
 
         {/* ── Play / Searching ── */}
         {status === "searching" ? (
@@ -213,4 +223,5 @@ const styles = StyleSheet.create({
   searchingSubtitle: { color: MD_COLORS.onSurfaceVariant, marginTop: 4 },
 
   playBtn: { borderRadius: 16 },
+  errorText: { color: MD_COLORS.error, textAlign: "center", marginBottom: 12 },
 });

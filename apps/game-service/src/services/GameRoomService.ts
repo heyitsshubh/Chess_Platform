@@ -3,23 +3,89 @@
 //
 // Manages the state of active games in Redis.
 // Utilizes @chess/engine to validate moves on the backend.
+//
+// Every operation on a game runs under a per-game lock so a move,
+// a resignation and a clock flag can't interleave across awaits.
+// (In-process lock: fine for one game-service instance. Running
+// several instances would need a Redis lock instead.)
 // ============================================================
 import { Redis } from "ioredis";
-import { ChessGame, START_FEN, MoveGenerator, Move } from "@chess/engine";
-import { ActiveGame, PlayerSession, TimeControl } from "../core/types";
+import {
+  ChessGame,
+  START_FEN,
+  MoveGenerator,
+  Move,
+  PieceType,
+  Color,
+  getLSB,
+} from "@chess/engine";
+import {
+  ActiveGame,
+  GameEndReason,
+  PlayerSession,
+  TimeControl,
+  Winner,
+} from "../core/types";
 import { PrismaClient } from "../generated/prisma";
 import { logger } from "@chess/logger";
 
+const GAME_TTL_SECONDS = 86400; // stale games expire after a day
+
+export interface GameEnd {
+  reason: GameEndReason;
+  winner?: Winner; // undefined = draw
+}
+
+export interface MoveResult {
+  valid: boolean;
+  error?: string;
+  game?: ActiveGame;
+  ended?: GameEnd;
+}
+
 export class GameRoomService {
+  private readonly locks = new Map<string, Promise<unknown>>();
+
   constructor(
     private readonly redis: Redis,
     private readonly prisma: PrismaClient,
   ) {}
 
+  private withLock<T>(gameId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(gameId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.catch(() => undefined);
+    this.locks.set(gameId, tail);
+    void tail.then(() => {
+      if (this.locks.get(gameId) === tail) this.locks.delete(gameId);
+    });
+    return run;
+  }
+
   // Parse time control (e.g. '3|0' -> 3 mins = 180,000 ms)
   private parseTimeControl(tc: TimeControl): number {
     const [mins] = tc.split("|");
-    return parseInt(mins) * 60 * 1000;
+    return parseInt(mins, 10) * 60 * 1000;
+  }
+
+  private sideToMove(game: ActiveGame): Color {
+    return game.fen.split(" ")[1] === "b" ? Color.BLACK : Color.WHITE;
+  }
+
+  /** Milliseconds left for the side to move, counting the running clock. */
+  timeLeftForSideToMove(game: ActiveGame, now = Date.now()): number {
+    const base =
+      this.sideToMove(game) === Color.WHITE ? game.whiteTime : game.blackTime;
+    return base - (now - game.lastMoveTimestamp);
+  }
+
+  private async save(game: ActiveGame) {
+    await this.redis.set(
+      `game:${game.gameId}`,
+      JSON.stringify(game),
+      "EX",
+      GAME_TTL_SECONDS,
+    );
   }
 
   async createGame(
@@ -47,15 +113,8 @@ export class GameRoomService {
       status: "IN_PROGRESS",
     };
 
-    // Store in Redis (1 day TTL to prevent stale games leaking forever)
-    await this.redis.set(
-      `game:${gameId}`,
-      JSON.stringify(activeGame),
-      "EX",
-      86400,
-    );
+    await this.save(activeGame);
 
-    // Create DB record
     await this.prisma.game.create({
       data: {
         id: gameId,
@@ -74,164 +133,190 @@ export class GameRoomService {
     return data ? JSON.parse(data) : null;
   }
 
-  async makeMove(
+  makeMove(
     gameId: string,
     userId: string,
     encodedMove: number,
-  ): Promise<{
-    valid: boolean;
-    game?: ActiveGame;
-    status?: "IN_PROGRESS" | "CHECKMATE" | "STALEMATE";
-    winner?: "WHITE" | "BLACK";
-  }> {
-    const game = await this.getGame(gameId);
-    if (!game || game.status !== "IN_PROGRESS") return { valid: false };
-
-    // Instantiate engine with current FEN
-    const chess = new ChessGame(game.fen);
-    const sideToMove = chess.board.sideToMove; // 0 = White, 1 = Black
-
-    // Verify it's the correct user's turn
-    const expectedUserId =
-      sideToMove === 0 ? game.white.userId : game.black.userId;
-    if (userId !== expectedUserId) return { valid: false };
-
-    // Extract fromSquare and toSquare from encodedMove
-    const fromSquare = encodedMove & 0x3f;
-    const toSquare = (encodedMove >> 6) & 0x3f;
-
-    // Verify move legality by matching from and to squares against legal moves
-    const legalMoves = chess.generateLegalMoves();
-    const matchedMove = legalMoves.find(
-      (m) => (m & 0x3f) === fromSquare && ((m >> 6) & 0x3f) === toSquare,
+  ): Promise<MoveResult> {
+    return this.withLock(gameId, () =>
+      this.makeMoveLocked(gameId, userId, encodedMove),
     );
+  }
+
+  private async makeMoveLocked(
+    gameId: string,
+    userId: string,
+    encodedMove: number,
+  ): Promise<MoveResult> {
+    if (
+      !Number.isInteger(encodedMove) ||
+      encodedMove < 0 ||
+      encodedMove > 0xffff
+    ) {
+      return { valid: false, error: "Malformed move" };
+    }
+
+    const game = await this.getGame(gameId);
+    if (!game || game.status !== "IN_PROGRESS") {
+      return { valid: false, error: "Game is not in progress" };
+    }
+
+    const chess = new ChessGame(game.fen);
+    const sideToMove = chess.board.sideToMove;
+    const expectedUserId =
+      sideToMove === Color.WHITE ? game.white.userId : game.black.userId;
+    if (userId !== expectedUserId) {
+      return { valid: false, error: "Not your turn" };
+    }
+
+    // Clock: a player whose time ran out loses, even if they then move
+    const now = Date.now();
+    const remaining = this.timeLeftForSideToMove(game, now);
+    if (remaining <= 0) {
+      const ended = await this.flag(game, sideToMove);
+      return { valid: false, error: "Time is up", game, ended };
+    }
+
+    // Match the client's from/to against the legal moves. Promotions have
+    // four legal moves per from/to: honour the requested piece (default queen).
+    const from = Move.getFrom(encodedMove);
+    const to = Move.getTo(encodedMove);
+    const candidates = chess
+      .generateLegalMoves()
+      .filter((m) => Move.getFrom(m) === from && Move.getTo(m) === to);
+
+    let matchedMove: number | undefined;
+    if (candidates.length > 0 && Move.isPromotion(candidates[0])) {
+      const wanted = Move.isPromotion(encodedMove)
+        ? Move.getPromotedPiece(encodedMove)
+        : PieceType.QUEEN;
+      matchedMove = candidates.find((m) => Move.getPromotedPiece(m) === wanted);
+    } else {
+      matchedMove = candidates[0];
+    }
 
     if (matchedMove === undefined) {
       logger.warn(
-        { gameId, userId, fromSquare, toSquare, encodedMove },
+        { gameId, userId, from, to, encodedMove },
         "Illegal move attempted",
       );
-      return { valid: false };
+      return { valid: false, error: "Illegal move" };
     }
 
-    // Update clocks
-    const now = Date.now();
-    const elapsed = now - game.lastMoveTimestamp;
-    if (sideToMove === 0) {
-      game.whiteTime -= elapsed;
-      if (game.whiteTime <= 0) game.whiteTime = 0; // Flag fallen handled elsewhere
-    } else {
-      game.blackTime -= elapsed;
-      if (game.blackTime <= 0) game.blackTime = 0;
-    }
+    if (sideToMove === Color.WHITE) game.whiteTime = remaining;
+    else game.blackTime = remaining;
     game.lastMoveTimestamp = now;
 
-    // Make move in engine using full matchedMove with flags
     chess.makeMove(matchedMove);
     game.fen = chess.getFen();
 
-    // Check for mate/stalemate
-    const nextLegalMoves = chess.generateLegalMoves();
-    let matchStatus: "IN_PROGRESS" | "CHECKMATE" | "STALEMATE" = "IN_PROGRESS";
-    let winner: "WHITE" | "BLACK" | undefined;
-
-    if (nextLegalMoves.length === 0) {
-      // Is king in check?
-      const kingSq = chess.board.getPieceBitboard(
-        chess.board.sideToMove,
-        5 /* KING */,
-      );
-      const isCheck = MoveGenerator.isSquareAttacked(
+    // Checkmate / stalemate
+    let ended: GameEnd | undefined;
+    if (chess.generateLegalMoves().length === 0) {
+      const opp = chess.board.sideToMove;
+      const kingSq = getLSB(chess.board.getPieceBitboard(opp, PieceType.KING));
+      const inCheck = MoveGenerator.isSquareAttacked(
         chess.board,
-        getLSB(kingSq),
-        chess.board.sideToMove ^ 1,
+        kingSq,
+        opp ^ 1,
       );
-
-      if (isCheck) {
-        matchStatus = "CHECKMATE";
-        winner = sideToMove === 0 ? "WHITE" : "BLACK";
-      } else {
-        matchStatus = "STALEMATE";
-      }
+      ended = inCheck
+        ? {
+            reason: "CHECKMATE",
+            winner: sideToMove === Color.WHITE ? "WHITE" : "BLACK",
+          }
+        : { reason: "STALEMATE" };
     }
 
-    // Save updated state to Redis
-    if (matchStatus !== "IN_PROGRESS") {
-      game.status = "COMPLETED";
-      await this.endGame(gameId, game, matchStatus, winner);
+    if (ended) {
+      await this.endGame(game, ended);
     } else {
-      await this.redis.set(`game:${gameId}`, JSON.stringify(game), "EX", 86400);
+      await this.save(game);
     }
 
-    return { valid: true, game, status: matchStatus, winner };
+    return { valid: true, game, ended };
   }
 
-  private async endGame(
+  /**
+   * Ends the game on time if the side to move has run out.
+   * Returns the end result, or the ms still left so the caller can re-arm its timer.
+   */
+  checkTimeout(
     gameId: string,
-    game: ActiveGame,
-    reason: string,
-    winner?: "WHITE" | "BLACK",
-  ) {
-    await this.redis.del(`game:${gameId}`);
+  ): Promise<{ ended?: GameEnd; remainingMs?: number }> {
+    return this.withLock(gameId, async () => {
+      const game = await this.getGame(gameId);
+      if (!game || game.status !== "IN_PROGRESS") return {};
+      const remaining = this.timeLeftForSideToMove(game);
+      if (remaining > 0) return { remainingMs: remaining };
+      const t0 = Date.now();
+      const ended = await this.flag(game, this.sideToMove(game));
+      logger.info(
+        { gameId, overByMs: -remaining, endGameMs: Date.now() - t0 },
+        "Player flagged",
+      );
+      return { ended };
+    });
+  }
 
-    let dbResult = "DRAW";
-    if (winner === "WHITE") dbResult = "WHITE_WINS";
-    if (winner === "BLACK") dbResult = "BLACK_WINS";
+  private async flag(game: ActiveGame, loser: Color): Promise<GameEnd> {
+    if (loser === Color.WHITE) game.whiteTime = 0;
+    else game.blackTime = 0;
+    const ended: GameEnd = {
+      reason: "TIMEOUT",
+      winner: loser === Color.WHITE ? "BLACK" : "WHITE",
+    };
+    await this.endGame(game, ended);
+    return ended;
+  }
+
+  /**
+   * Resign (or abandon) a game. Only one of the two players may do this.
+   * Returns the end result, or null if the user can't resign this game.
+   */
+  resign(
+    gameId: string,
+    userId: string,
+    reason: "RESIGNATION" | "ABANDONED" = "RESIGNATION",
+  ): Promise<GameEnd | null> {
+    return this.withLock(gameId, async () => {
+      const game = await this.getGame(gameId);
+      if (!game || game.status !== "IN_PROGRESS") return null;
+
+      let winner: Winner;
+      if (game.white.userId === userId) winner = "BLACK";
+      else if (game.black.userId === userId) winner = "WHITE";
+      else {
+        logger.warn({ gameId, userId }, "Non-participant tried to resign");
+        return null;
+      }
+
+      const ended: GameEnd = { reason, winner };
+      await this.endGame(game, ended);
+      return ended;
+    });
+  }
+
+  private async endGame(game: ActiveGame, ended: GameEnd) {
+    game.status = "COMPLETED";
+    await this.redis.del(`game:${game.gameId}`);
+
+    const result =
+      ended.winner === "WHITE"
+        ? "WHITE_WINS"
+        : ended.winner === "BLACK"
+          ? "BLACK_WINS"
+          : "DRAW";
 
     await this.prisma.game.update({
-      where: { id: gameId },
+      where: { id: game.gameId },
       data: {
         status: "COMPLETED",
-        pgn: game.fen, // simplified: saving FEN instead of full PGN for now
-        result: dbResult as any,
-        reason: reason as any,
+        pgn: game.fen, // simplified: final FEN instead of full PGN for now
+        result,
+        reason: ended.reason,
         endedAt: new Date(),
       },
     });
   }
-
-  async resign(
-    gameId: string,
-    resigningUserId: string,
-  ): Promise<ActiveGame | null> {
-    const game = await this.getGame(gameId);
-    if (!game || game.status !== "IN_PROGRESS") return null;
-
-    const winner = game.white.userId === resigningUserId ? "BLACK" : "WHITE";
-    game.status = "COMPLETED";
-    await this.endGame(gameId, game, "RESIGNATION", winner);
-
-    return game;
-  }
-}
-
-// Helper for bitboard processing
-function getLSB(bitboard: bigint): number {
-  if (bitboard === 0n) return -1;
-  let b = bitboard ^ (bitboard - 1n);
-  let index = 0;
-  if ((b & 0xffffffff00000000n) !== 0n) {
-    index += 32;
-    b >>= 32n;
-  }
-  if ((b & 0xffff0000n) !== 0n) {
-    index += 16;
-    b >>= 16n;
-  }
-  if ((b & 0xff00n) !== 0n) {
-    index += 8;
-    b >>= 8n;
-  }
-  if ((b & 0xf0n) !== 0n) {
-    index += 4;
-    b >>= 4n;
-  }
-  if ((b & 0xcn) !== 0n) {
-    index += 2;
-    b >>= 2n;
-  }
-  if ((b & 0x2n) !== 0n) {
-    index += 1;
-  }
-  return index;
 }
