@@ -57,8 +57,9 @@ async function bootstrap() {
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
 
-  // Health check (used by Kubernetes liveness probe)
-  app.get("/health", (_req, res) => {
+  // Health check. /auth/health is what NGINX, Docker and CD probe
+  // (NGINX forwards /auth/* unchanged); /health is kept for direct access.
+  app.get(["/health", "/auth/health"], (_req, res) => {
     res.json({ status: "ok", service: env.SERVICE_NAME });
   });
 

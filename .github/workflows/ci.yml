@@ -92,19 +92,21 @@ jobs:
         ports:
           - 6379:6379
 
+    # Names must match apps/*/src/config/env.ts. DATABASE_URL differs per
+    # service, so it is set on the steps that need it.
     env:
-      DATABASE_URL: postgresql://chess_admin:chess_password@localhost:5432/chess_auth_db
-      JWT_SECRET: ci-jwt-secret-min-32-characters-long
-      JWT_EXPIRES_IN: 15m
-      REFRESH_TOKEN_SECRET: ci-refresh-secret-min-32-characters
-      REFRESH_TOKEN_EXPIRES_IN: 7d
-      REDIS_URL: redis://localhost:6379
-      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY || 're_dummy_key' }}
-      EMAIL_FROM: noreply@chess.test
-      GRPC_PORT: 50051
+      NODE_ENV: test
+      AUTH_DATABASE_URL: postgresql://chess_admin:chess_password@localhost:5432/chess_auth_db
       GAME_DATABASE_URL: postgresql://chess_admin:chess_password@localhost:5432/chess_game_db
-      AUTH_GRPC_HOST: localhost
-      AUTH_GRPC_PORT: 50051
+      REDIS_URL: redis://localhost:6379
+      JWT_ACCESS_SECRET: ci-jwt-access-secret-min-32-characters
+      JWT_REFRESH_SECRET: ci-jwt-refresh-secret-min-32-characters
+      JWT_ACCESS_EXPIRES_IN: 15m
+      JWT_REFRESH_EXPIRES_IN: 7d
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY || 're_dummy_key' }}
+      RESEND_FROM_EMAIL: noreply@chess.test
+      APP_URL: http://localhost:3000
+      AUTH_SERVICE_GRPC_URL: localhost:50051
 
     steps:
       - name: Checkout
@@ -136,12 +138,40 @@ jobs:
 
       - name: Run Prisma migrations
         run: |
-          pnpm --filter @chess/auth-service exec prisma migrate deploy
-          pnpm --filter @chess/game-service exec prisma migrate deploy
+          DATABASE_URL=$AUTH_DATABASE_URL pnpm --filter @chess/auth-service exec prisma migrate deploy
+          DATABASE_URL=$GAME_DATABASE_URL pnpm --filter @chess/game-service exec prisma migrate deploy
+
+      # The committed generated client only contains a Windows query engine
+      - name: Generate Prisma clients
+        run: |
+          pnpm --filter @chess/auth-service exec prisma generate
+          pnpm --filter @chess/game-service exec prisma generate
 
       - name: Build all services
-        run: pnpm turbo run build
+        run: pnpm turbo run build --force
+
+      - name: Start services
+        run: |
+          DATABASE_URL=$AUTH_DATABASE_URL PORT=3001 nohup node apps/auth-service/dist/index.js > auth.log 2>&1 &
+          DATABASE_URL=$GAME_DATABASE_URL PORT=3002 nohup node apps/game-service/dist/index.js > game.log 2>&1 &
+          for url in http://localhost:3001/auth/health http://localhost:3002/game/health; do
+            for i in $(seq 1 30); do
+              curl -sf "$url" > /dev/null && echo "✅ $url" && break
+              [ "$i" = 30 ] && echo "❌ $url never became healthy" && exit 1
+              sleep 1
+            done
+          done
 
       - name: Run integration test
         run: npx ts-node integration_test.ts
         timeout-minutes: 3
+        env:
+          # No NGINX in CI: talk to the services directly
+          AUTH_API_URL: http://localhost:3001/auth
+          SOCKET_URL: http://localhost:3002
+
+      - name: Service logs
+        if: always()
+        run: |
+          echo "── auth-service ──"; cat auth.log || true
+          echo "── game-service ──"; cat game.log || true

@@ -4,7 +4,11 @@
 # Uses pre-built images from GHCR (pushed by CD workflow).
 # Run on your server: docker compose -f docker-compose.prod.yml up -d
 #
-# Env file: .env.production (not committed — copy from .env.example)
+# Env files (not committed), placed next to this file in docker/:
+#   .env       — compose variables (POSTGRES_PASSWORD, REDIS_PASSWORD, GHCR_OWNER)
+#   .env.auth  — auth-service config
+#   .env.game  — game-service config
+# See .github/SECRETS.md for their contents.
 # =============================================================
 
 version: '3.8'
@@ -71,7 +75,8 @@ services:
   # Application Services (images from GHCR)
   # ─────────────────────────────────────────────────────────
   auth-service:
-    image: ghcr.io/${GHCR_OWNER}/chess-auth-service:latest
+    # IMAGE_TAG is set by the CD workflow (sha-<commit>); defaults to latest
+    image: ghcr.io/${GHCR_OWNER}/chess-auth-service:${IMAGE_TAG:-latest}
     container_name: chess_auth
     restart: unless-stopped
     depends_on:
@@ -90,7 +95,7 @@ services:
       retries: 3
 
   game-service:
-    image: ghcr.io/${GHCR_OWNER}/chess-game-service:latest
+    image: ghcr.io/${GHCR_OWNER}/chess-game-service:${IMAGE_TAG:-latest}
     container_name: chess_game
     restart: unless-stopped
     depends_on:
@@ -105,6 +110,7 @@ services:
     env_file: .env.game
     environment:
       NODE_ENV: production
+      AUTH_SERVICE_GRPC_URL: auth-service:50051
     networks: [chess-net]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3002/game/health"]

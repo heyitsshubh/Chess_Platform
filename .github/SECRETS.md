@@ -57,34 +57,45 @@ npx expo whoami   # confirm logged in
 
 ## Production `.env` Files (on your server)
 
-Create these at `$DEPLOY_PATH/` on your production server. **Never commit them.**
+Create these in `$DEPLOY_PATH/docker/` (next to `docker-compose.prod.yml`) on your
+production server. **Never commit them.** Variable names must match the Zod schemas in
+`apps/*/src/config/env.ts`. A missing or invalid one makes the service exit at startup.
 
 ### `.env.auth`
 ```env
 PORT=3001
+SERVICE_NAME=auth-service
 DATABASE_URL=postgresql://chess_admin:<password>@postgres:5432/chess_auth_db
-JWT_SECRET=<min-32-char-secret>
-JWT_EXPIRES_IN=15m
-REFRESH_TOKEN_SECRET=<min-32-char-secret>
-REFRESH_TOKEN_EXPIRES_IN=7d
 REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379
+JWT_ACCESS_SECRET=<min-32-char-secret>
+JWT_REFRESH_SECRET=<different-min-32-char-secret>
+JWT_ACCESS_EXPIRES_IN=15m
+JWT_REFRESH_EXPIRES_IN=7d
 RESEND_API_KEY=re_<your-key>
-EMAIL_FROM=noreply@yourdomain.com
-GRPC_PORT=50051
+RESEND_FROM_EMAIL=noreply@yourdomain.com
+APP_URL=https://yourdomain.com
 ```
+The gRPC server always listens on port `50051`.
 
 ### `.env.game`
 ```env
 PORT=3002
+SERVICE_NAME=game-service
 DATABASE_URL=postgresql://chess_admin:<password>@postgres:5432/chess_game_db
-JWT_SECRET=<same-secret-as-auth>
 REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379
-KAFKA_BROKERS=kafka:29092
-AUTH_GRPC_HOST=auth-service
-AUTH_GRPC_PORT=50051
+JWT_ACCESS_SECRET=<same-value-as-auth>
+```
+`AUTH_SERVICE_GRPC_URL=auth-service:50051` is already set in `docker-compose.prod.yml`.
+
+### Database migrations
+The runtime images don't include the Prisma CLI. Apply migrations from a checkout
+(or CI) with network access to the database:
+```bash
+DATABASE_URL=postgresql://…/chess_auth_db pnpm --filter @chess/auth-service exec prisma migrate deploy
+DATABASE_URL=postgresql://…/chess_game_db pnpm --filter @chess/game-service exec prisma migrate deploy
 ```
 
-### `.env` (for docker-compose.prod.yml)
+### `.env` (compose variables for docker-compose.prod.yml)
 ```env
 POSTGRES_PASSWORD=<strong-password>
 POSTGRES_USER=chess_admin

@@ -1,18 +1,29 @@
+# =============================================================
+# Auth Service — Multi-stage Dockerfile (build context: repo root)
+#
+# Stage 1 (deps):    install ALL deps for building
+# Stage 2 (builder): prisma generate + compile TypeScript → dist/
+# Stage 3 (runner):  production deps + built output only
+# =============================================================
 
+# ---- Stage 1: Install all dependencies ----
 FROM node:20-alpine AS deps
-RUN npm install -g pnpm@9
+# Prisma's query engine needs OpenSSL to detect the right binary on Alpine
+RUN apk add --no-cache openssl && npm install -g pnpm@9
 WORKDIR /app
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/shared-config/package.json   ./packages/shared-config/
 COPY packages/shared-errors/package.json   ./packages/shared-errors/
 COPY packages/shared-logger/package.json   ./packages/shared-logger/
 COPY packages/shared-grpc/package.json     ./packages/shared-grpc/
 COPY apps/auth-service/package.json        ./apps/auth-service/
 
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile --filter @chess/auth-service...
 
 # ---- Stage 2: Build ----
 FROM deps AS builder
+COPY packages/shared-config/  ./packages/shared-config/
 COPY packages/shared-errors/  ./packages/shared-errors/
 COPY packages/shared-logger/  ./packages/shared-logger/
 COPY packages/shared-grpc/    ./packages/shared-grpc/
@@ -20,34 +31,39 @@ COPY apps/auth-service/       ./apps/auth-service/
 
 RUN pnpm --filter @chess/errors build
 RUN pnpm --filter @chess/logger build
-RUN pnpm --filter @chess/grpc   build
 RUN pnpm --filter @chess/auth-service exec prisma generate
+# build also copies src/generated → dist/generated (the compiled code requires it there)
 RUN pnpm --filter @chess/auth-service build
 
 # ---- Stage 3: Runtime ----
 FROM node:20-alpine AS runner
-RUN npm install -g pnpm@9
+RUN apk add --no-cache openssl && npm install -g pnpm@9
 
 ENV NODE_ENV=production
+# @chess/logger tags every log line with this
+ENV SERVICE_NAME=auth-service
 WORKDIR /app
 
 # Workspace scaffolding
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/shared-config/package.json   ./packages/shared-config/
 COPY packages/shared-errors/package.json   ./packages/shared-errors/
 COPY packages/shared-logger/package.json   ./packages/shared-logger/
 COPY packages/shared-grpc/package.json     ./packages/shared-grpc/
 COPY apps/auth-service/package.json        ./apps/auth-service/
 
-# Install production-only deps
-RUN pnpm install --frozen-lockfile --prod
+# Install production-only deps. --ignore-scripts: the root "prepare: husky" would
+# fail (husky is a devDependency) and the Prisma engine already ships in dist/generated.
+RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @chess/auth-service...
 
 # Copy built artifacts from builder
 COPY --from=builder /app/packages/shared-errors/dist  ./packages/shared-errors/dist
 COPY --from=builder /app/packages/shared-logger/dist  ./packages/shared-logger/dist
-COPY --from=builder /app/packages/shared-grpc/dist    ./packages/shared-grpc/dist
+# @chess/grpc is plain JS with no build step: ship its sources + proto
+COPY packages/shared-grpc/index.js packages/shared-grpc/index.d.ts ./packages/shared-grpc/
+COPY packages/shared-grpc/proto                       ./packages/shared-grpc/proto
 COPY --from=builder /app/apps/auth-service/dist       ./apps/auth-service/dist
 COPY --from=builder /app/apps/auth-service/prisma     ./apps/auth-service/prisma
-COPY --from=builder /app/apps/auth-service/src/generated  ./apps/auth-service/src/generated
 
 EXPOSE 3001
 EXPOSE 50051

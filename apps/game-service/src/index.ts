@@ -29,7 +29,8 @@ async function bootstrap() {
   const app = express();
   const server = http.createServer(app);
 
-  app.get("/health", (_req, res) => {
+  // /game/health is what NGINX, Docker and CD probe; /health for direct access.
+  app.get(["/health", "/game/health"], (_req, res) => {
     res.json({ status: "ok", service: env.SERVICE_NAME });
   });
 
